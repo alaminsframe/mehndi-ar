@@ -13,13 +13,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
-      - name: Set up Java 17
-        uses: actions/setup-java@v4
+      - name: Set up Java 21
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
@@ -38,9 +38,23 @@ jobs:
       - name: Build split-ABI release APKs
         run: flutter build apk --release --split-per-abi
 
-      - name: Upload Android Release APKs
+      - name: Upload Android Release APKs Artifact
         uses: actions/upload-artifact@v4
         with:
           name: mehndi-ar-android-apks
           path: build/app/outputs/flutter-apk/app-*-release.apk
           retention-days: 30
+
+      - name: Publish Direct-Download GitHub Release (latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk mehndi-ar-arm64.apk
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk mehndi-ar-armv7.apk
+          if gh release view v1.0.0 >/dev/null 2>&1; then
+            gh release upload v1.0.0 mehndi-ar-arm64.apk mehndi-ar-armv7.apk --clobber
+          else
+            gh release create v1.0.0 mehndi-ar-arm64.apk mehndi-ar-armv7.apk \
+              --title "Mehndi AR v1.0.0 — 3D Virtual Try-On" \
+              --notes "Download **mehndi-ar-arm64.apk** (recommended for modern Android phones) or **mehndi-ar-armv7.apk** (older 32-bit Android phones) and install directly on your phone."
+          fi
