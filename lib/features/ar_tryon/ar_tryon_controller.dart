@@ -37,6 +37,8 @@ class ArTryOnController extends ChangeNotifier {
 
   bool _isInitializing = true;
   bool _cameraPermissionGranted = false;
+  bool _cameraPermanentlyDenied = false;
+  String? _cameraErrorMessage;
   bool _useFrontCamera = false;
   bool _studioPreviewMode = false;
   bool _studioHandPresent = true;
@@ -52,6 +54,8 @@ class ArTryOnController extends ChangeNotifier {
 
   bool get isInitializing => _isInitializing;
   bool get cameraPermissionGranted => _cameraPermissionGranted;
+  bool get cameraPermanentlyDenied => _cameraPermanentlyDenied;
+  String? get cameraErrorMessage => _cameraErrorMessage;
   bool get useFrontCamera => _useFrontCamera;
   bool get isStudioPreviewMode => _studioPreviewMode || _nativeSession == null;
   bool get studioHandPresent => _studioHandPresent;
@@ -116,6 +120,7 @@ class ArTryOnController extends ChangeNotifier {
   }
 
   Future<void> _startNativeCameraIfPermitted() async {
+    _cameraErrorMessage = null;
     if (Platform.environment.containsKey('FLUTTER_TEST')) {
       _cameraPermissionGranted = false;
       _studioPreviewMode = true;
@@ -124,12 +129,15 @@ class ArTryOnController extends ChangeNotifier {
     }
 
     try {
-      final status = await Permission.camera
-          .request()
-          .timeout(const Duration(seconds: 8));
+      var status = await Permission.camera.status;
+      if (!status.isGranted) {
+        status = await Permission.camera.request();
+      }
       _cameraPermissionGranted = status.isGranted;
-    } catch (_) {
+      _cameraPermanentlyDenied = status.isPermanentlyDenied;
+    } catch (e) {
       _cameraPermissionGranted = false;
+      _cameraErrorMessage = 'ক্যামেরা পারমিশন চেক করা যায়নি: $e';
     }
 
     if (!_cameraPermissionGranted) {
@@ -138,15 +146,21 @@ class ArTryOnController extends ChangeNotifier {
       return;
     }
 
-    final info = await _arBridge.startEngine(useFrontCamera: _useFrontCamera);
-    if (info == null) {
+    final startResult = await _arBridge.startEngine(
+      useFrontCamera: _useFrontCamera,
+    );
+    if (!startResult.isSuccess || startResult.session == null) {
       _studioPreviewMode = true;
+      _cameraErrorMessage =
+          '${startResult.errorCode ?? 'ERROR'}: ${startResult.errorMessage ?? 'ক্যামেরা চালু করা যায়নি'}';
       _telemetry = const TrackingTelemetry(phase: TrackingPhase.studioPreview);
       return;
     }
 
-    _nativeSession = info;
+    _nativeSession = startResult.session;
     _studioPreviewMode = false;
+    _cameraErrorMessage = null;
+    _telemetry = const TrackingTelemetry(phase: TrackingPhase.searching);
 
     _telemetrySub?.cancel();
     _telemetrySub = _arBridge.telemetryStream().listen((event) {
@@ -159,6 +173,9 @@ class ArTryOnController extends ChangeNotifier {
   }
 
   Future<void> retryCameraPermission() async {
+    if (_cameraPermanentlyDenied) {
+      await openAppSettings();
+    }
     await _startNativeCameraIfPermitted();
     notifyListeners();
   }

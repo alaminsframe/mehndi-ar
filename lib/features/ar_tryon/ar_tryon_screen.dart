@@ -282,6 +282,74 @@ class _ArTryOnScreenState extends State<ArTryOnScreen> {
                     ),
                   ),
 
+                  // 2b. Clear Action Banner if Live Camera didn't start (permission or device error)
+                  if (!_controller.isInitializing && nativeInfo == null)
+                    Positioned(
+                      top: MediaQuery.of(context).padding.top + 64,
+                      left: 16,
+                      right: 16,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          color: MehndiTheme.surfaceGlass,
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(
+                            color: MehndiTheme.antiqueGold.withValues(alpha: 0.55),
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(
+                              Icons.videocam_off_rounded,
+                              color: MehndiTheme.antiqueGold,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                _controller.cameraErrorMessage ??
+                                    (_controller.cameraPermanentlyDenied
+                                        ? 'লাইভ ৩ডি ক্যামেরা চালাতে সেটিংস থেকে Camera অনুমতি দিন।'
+                                        : 'লাইভ ৩ডি ক্যামেরা চালাতে ক্যামেরা অনুমতি দিন।'),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: MehndiTheme.warmCream,
+                                  fontSize: 11.5,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            FilledButton(
+                              onPressed: _controller.retryCameraPermission,
+                              style: FilledButton.styleFrom(
+                                backgroundColor: MehndiTheme.antiqueGold,
+                                foregroundColor: MehndiTheme.bgObsidian,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 6,
+                                ),
+                                minimumSize: Size.zero,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              child: Text(
+                                _controller.cameraPermanentlyDenied
+                                    ? 'সেটিংস'
+                                    : 'চালু করুন',
+                                style: const TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+
                   // 3. Palm / Back Switcher + Persistent Anchor Lock Pill
                   Positioned(
                     left: 16,

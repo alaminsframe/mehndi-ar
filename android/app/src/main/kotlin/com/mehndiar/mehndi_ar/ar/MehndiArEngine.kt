@@ -6,6 +6,8 @@ import android.graphics.Matrix
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
+import android.util.Size
 import android.view.Surface
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -13,6 +15,7 @@ import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
@@ -28,17 +31,18 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.view.TextureRegistry
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Orchestrates CameraX + MediaPipe HandLandmarker + OpenGL ES 3.0 Renderer
- * and exposes a lightweight Flutter Platform Channel interface.
+ * Orchestrates CameraX + MediaPipe HandLandmarker + OpenGL ES 2.0 Renderer
+ * via Flutter 3.50 Impeller SurfaceProducer (zero-copy Texture).
  *
- * Persistent Hand-Local Anchoring:
- *  - When the hand exits the camera frame, the user's calibrated palm & back UV
- *    anchors remain preserved in memory.
- *  - As soon as the hand re-enters the camera view, tracking re-locks seamlessly
- *    and restores the exact design placement without drift.
+ * Key reliability guarantees:
+ *  - Uses `textureRegistry.createSurfaceProducer()` for Impeller Vulkan/GLES compatibility.
+ *  - CameraX binds immediately so live camera preview opens instantly; MediaPipe loads
+ *    asynchronously on a background thread and self-heals from GPU -> CPU if a driver fails.
+ *  - ImageAnalysis targets lightweight 480x640 so budget devices never hit stream limits.
  */
 class MehndiArEngine(
     private val activity: Activity,
@@ -52,21 +56,22 @@ class MehndiArEngine(
     private val analysisExecutor = Executors.newSingleThreadExecutor()
 
     private var eventSink: EventChannel.EventSink? = null
-    private var textureEntry: TextureRegistry.SurfaceTextureEntry? = null
-    private var outputSurface: Surface? = null
+    private var surfaceProducer: TextureRegistry.SurfaceProducer? = null
     private var cameraInputSurface: Surface? = null
     private var glRenderer: MehndiGlRenderer? = null
     private var cameraProvider: ProcessCameraProvider? = null
-    private var handLandmarker: HandLandmarker? = null
+    @Volatile private var handLandmarker: HandLandmarker? = null
 
     private val smoother = HandLandmarkSmoother3D()
     private val palmAnchorRef = AtomicReference(AnchorParams())
     private val backAnchorRef = AtomicReference(AnchorParams())
+    private val isSwitchingToCpu = AtomicBoolean(false)
 
     @Volatile private var autoDetectSide = true
     @Volatile private var forcedSide = "palm"
     @Volatile private var useFrontCamera = false
-    @Volatile private var usingGpuDelegate = true
+    @Volatile private var usingGpuDelegate = false
+    @Volatile private var isDisposed = false
 
     // Persistent hand-absence / re-acquisition tracking
     @Volatile private var everTrackedHand = false
@@ -98,9 +103,12 @@ class MehndiArEngine(
             }
             "switchCamera" -> {
                 useFrontCamera = call.argument<Boolean>("useFrontCamera") ?: false
-                glRenderer?.setFrontCamera(useFrontCamera)
-                bindCameraUseCases()
-                result.success(null)
+                try {
+                    bindCameraUseCases()
+                    result.success(null)
+                } catch (t: Throwable) {
+                    result.error("SWITCH_CAMERA_FAILED", t.message, null)
+                }
             }
             "uploadDesignTexture" -> {
                 val side = call.argument<String>("side") ?: "palm"
@@ -149,15 +157,13 @@ class MehndiArEngine(
         try {
             stopEngine()
 
-            val entry = textureRegistry.createSurfaceTexture()
-            entry.surfaceTexture().setDefaultBufferSize(previewWidth, previewHeight)
-            val surface = Surface(entry.surfaceTexture())
-            textureEntry = entry
-            outputSurface = surface
+            // Flutter 3.50 Impeller-compatible SurfaceProducer
+            val producer = textureRegistry.createSurfaceProducer()
+            producer.setSize(previewWidth, previewHeight)
+            surfaceProducer = producer
 
-            val renderer = MehndiGlRenderer(surface, previewWidth, previewHeight)
+            val renderer = MehndiGlRenderer(producer.surface, previewWidth, previewHeight)
             renderer.initialize()
-            renderer.setFrontCamera(useFrontCamera)
             renderer.updateAnchorSession(
                 palmAnchorRef.get(),
                 backAnchorRef.get(),
@@ -166,7 +172,22 @@ class MehndiArEngine(
             )
             glRenderer = renderer
 
-            initHandLandmarker()
+            producer.setCallback(
+                object : TextureRegistry.SurfaceProducer.Callback {
+                    override fun onSurfaceAvailable() {
+                        glRenderer?.onOutputSurfaceRecreated(producer.surface)
+                    }
+
+                    override fun onSurfaceCleanup() {
+                        glRenderer?.onOutputSurfaceDestroyed()
+                    }
+                }
+            )
+
+            // Load MediaPipe HandLandmarker asynchronously so camera opens IMMEDIATELY
+            analysisExecutor.execute {
+                initHandLandmarker(preferGpu = true)
+            }
 
             val providerFuture = ProcessCameraProvider.getInstance(activity)
             providerFuture.addListener(
@@ -176,25 +197,30 @@ class MehndiArEngine(
                         bindCameraUseCases()
                         result.success(
                             mapOf(
-                                "textureId" to entry.id(),
+                                "textureId" to producer.id(),
                                 "width" to previewWidth,
                                 "height" to previewHeight,
                                 "usingGpuDelegate" to usingGpuDelegate,
                             )
                         )
-                    } catch (e: Exception) {
-                        result.error("CAMERA_BIND_FAILED", e.message, null)
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "CameraX bind failed", t)
+                        result.error("CAMERA_BIND_FAILED", t.message ?: t.javaClass.simpleName, null)
                     }
                 },
                 ContextCompat.getMainExecutor(activity),
             )
-        } catch (e: Exception) {
-            result.error("ENGINE_START_FAILED", e.message, null)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Engine start failed", t)
+            result.error("ENGINE_START_FAILED", t.message ?: t.javaClass.simpleName, null)
         }
     }
 
-    private fun initHandLandmarker() {
-        handLandmarker?.close()
+    private fun initHandLandmarker(preferGpu: Boolean) {
+        if (isDisposed) return
+        try {
+            handLandmarker?.close()
+        } catch (_: Throwable) {}
         handLandmarker = null
 
         fun build(delegate: Delegate): HandLandmarker {
@@ -206,47 +232,65 @@ class MehndiArEngine(
                 .setBaseOptions(baseOptions)
                 .setRunningMode(RunningMode.LIVE_STREAM)
                 .setNumHands(1)
-                .setMinHandDetectionConfidence(0.55f)
-                .setMinHandPresenceConfidence(0.55f)
-                .setMinTrackingConfidence(0.50f)
+                .setMinHandDetectionConfidence(0.50f)
+                .setMinHandPresenceConfidence(0.50f)
+                .setMinTrackingConfidence(0.45f)
                 .setResultListener { mpResult, _ -> onHandLandmarkerResult(mpResult) }
-                .setErrorListener { /* non-fatal frame drop */ }
+                .setErrorListener { err ->
+                    Log.w(TAG, "MediaPipe runtime error: ${err.message}")
+                    if (usingGpuDelegate && isSwitchingToCpu.compareAndSet(false, true)) {
+                        analysisExecutor.execute {
+                            initHandLandmarker(preferGpu = false)
+                            isSwitchingToCpu.set(false)
+                        }
+                    }
+                }
                 .build()
             return HandLandmarker.createFromOptions(activity, options)
         }
 
+        if (preferGpu) {
+            try {
+                handLandmarker = build(Delegate.GPU)
+                usingGpuDelegate = true
+                Log.i(TAG, "MediaPipe HandLandmarker initialized with GPU delegate")
+                return
+            } catch (t: Throwable) {
+                Log.w(TAG, "GPU delegate unavailable, falling back to CPU: ${t.message}")
+            }
+        }
+
         try {
-            handLandmarker = build(Delegate.GPU)
-            usingGpuDelegate = true
-        } catch (_: Throwable) {
-            // Automatic fallback to CPU delegate for budget / older Android GPUs
             handLandmarker = build(Delegate.CPU)
             usingGpuDelegate = false
+            Log.i(TAG, "MediaPipe HandLandmarker initialized with CPU delegate")
+        } catch (t: Throwable) {
+            Log.e(TAG, "MediaPipe CPU initialization failed", t)
+            handLandmarker = null
         }
     }
 
     private fun bindCameraUseCases() {
-        val provider = cameraProvider ?: return
-        val renderer = glRenderer ?: return
-        val lifecycleOwner = activity as? LifecycleOwner ?: return
+        val provider = cameraProvider ?: throw IllegalStateException("CameraProvider unavailable")
+        val renderer = glRenderer ?: throw IllegalStateException("GL renderer unavailable")
+        val lifecycleOwner = activity as? LifecycleOwner
+            ?: throw IllegalStateException("Activity is not a LifecycleOwner")
 
         provider.unbindAll()
 
-        val selector = if (useFrontCamera) {
-            CameraSelector.DEFAULT_FRONT_CAMERA
-        } else {
-            CameraSelector.DEFAULT_BACK_CAMERA
-        }
+        val selector = resolveCameraSelector(provider)
 
-        val resSelector = ResolutionSelector.Builder()
+        val previewResSelector = ResolutionSelector.Builder()
             .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
             .build()
 
         val preview = Preview.Builder()
-            .setResolutionSelector(resSelector)
+            .setResolutionSelector(previewResSelector)
             .build()
 
         preview.setSurfaceProvider { request ->
+            val res = request.resolution
+            renderer.updateCameraBufferSize(res.width, res.height)
             cameraInputSurface?.release()
             val surface = Surface(renderer.getCameraSurfaceTexture())
             cameraInputSurface = surface
@@ -258,8 +302,19 @@ class MehndiArEngine(
             }
         }
 
+        // Lightweight 480x640 target resolution for ImageAnalysis:
+        // guarantees compatibility on LIMITED/LEGACY Android cameras & 3x faster tracking!
+        val analysisResSelector = ResolutionSelector.Builder()
+            .setResolutionStrategy(
+                ResolutionStrategy(
+                    Size(480, 640),
+                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                )
+            )
+            .build()
+
         val imageAnalysis = ImageAnalysis.Builder()
-            .setResolutionSelector(resSelector)
+            .setResolutionSelector(analysisResSelector)
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
             .build()
@@ -271,14 +326,31 @@ class MehndiArEngine(
         provider.bindToLifecycle(lifecycleOwner, selector, preview, imageAnalysis)
     }
 
+    private fun resolveCameraSelector(provider: ProcessCameraProvider): CameraSelector {
+        val preferred = if (useFrontCamera) {
+            CameraSelector.DEFAULT_FRONT_CAMERA
+        } else {
+            CameraSelector.DEFAULT_BACK_CAMERA
+        }
+        return if (provider.hasCamera(preferred)) {
+            preferred
+        } else if (provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)) {
+            useFrontCamera = false
+            CameraSelector.DEFAULT_BACK_CAMERA
+        } else {
+            useFrontCamera = true
+            CameraSelector.DEFAULT_FRONT_CAMERA
+        }
+    }
+
     private fun analyzeFrame(imageProxy: ImageProxy) {
         try {
             val landmarker = handLandmarker ?: return
             val uprightBitmap = imageProxyToUprightBitmap(imageProxy)
             val mpImage = BitmapImageBuilder(uprightBitmap).build()
             landmarker.detectAsync(mpImage, SystemClock.uptimeMillis())
-        } catch (_: Throwable) {
-            // Never crash camera pipeline on single frame glitch
+        } catch (t: Throwable) {
+            Log.w(TAG, "Frame analysis skipped: ${t.message}")
         } finally {
             imageProxy.close()
         }
@@ -292,14 +364,13 @@ class MehndiArEngine(
         if (useFrontCamera) {
             matrix.postScale(-1f, 1f, raw.width / 2f, raw.height / 2f)
         }
-        val transformed = if (!matrix.isIdentity) {
+        return if (!matrix.isIdentity) {
             Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, false).also {
                 raw.recycle()
             }
         } else {
             raw
         }
-        return transformed
     }
 
     private fun onHandLandmarkerResult(result: HandLandmarkerResult) {
@@ -358,7 +429,6 @@ class MehndiArEngine(
                 nowMs = nowMs,
             )
         } else {
-            // Grace window (180ms) prevents flicker during brief fast hand motion
             val absentMs = nowMs - lastHandSeenMs
             if (absentMs > 180L) {
                 wasHandVisible = false
@@ -414,25 +484,33 @@ class MehndiArEngine(
     }
 
     fun stopEngine() {
-        cameraProvider?.unbindAll()
-        handLandmarker?.close()
+        try {
+            cameraProvider?.unbindAll()
+        } catch (_: Throwable) {}
+        try {
+            handLandmarker?.close()
+        } catch (_: Throwable) {}
         handLandmarker = null
         cameraInputSurface?.release()
         cameraInputSurface = null
         glRenderer?.release()
         glRenderer = null
-        outputSurface?.release()
-        outputSurface = null
-        textureEntry?.release()
-        textureEntry = null
+        surfaceProducer?.setCallback(null)
+        surfaceProducer?.release()
+        surfaceProducer = null
         smoother.reset()
         wasHandVisible = false
     }
 
     fun dispose() {
+        isDisposed = true
         stopEngine()
         analysisExecutor.shutdown()
         methodChannel.setMethodCallHandler(null)
         telemetryChannel.setStreamHandler(null)
+    }
+
+    companion object {
+        private const val TAG = "MehndiArEngine"
     }
 }

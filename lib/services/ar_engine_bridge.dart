@@ -21,8 +21,22 @@ class NativeArSessionInfo {
   final bool usingGpuDelegate;
 }
 
+class ArEngineStartResult {
+  const ArEngineStartResult({
+    this.session,
+    this.errorCode,
+    this.errorMessage,
+  });
+
+  final NativeArSessionInfo? session;
+  final String? errorCode;
+  final String? errorMessage;
+
+  bool get isSuccess => session != null;
+}
+
 /// Zero-copy Platform Channel Bridge to:
-///  - Android: CameraX + MediaPipe HandLandmarker + OpenGL ES 3.0 Flutter Texture
+///  - Android: CameraX + MediaPipe HandLandmarker + OpenGL ES 2.0 Impeller SurfaceProducer
 ///  - iOS: AVFoundation + Vision/MediaPipe + Metal Flutter Texture
 class ArEngineBridge {
   static const MethodChannel _methodChannel =
@@ -34,25 +48,48 @@ class ArEngineBridge {
 
   /// Starts native camera + MediaPipe 3D hand landmarker + GPU renderer
   /// outputting directly to a Flutter `Texture(textureId: ...)`.
-  Future<NativeArSessionInfo?> startEngine({bool useFrontCamera = false}) async {
+  Future<ArEngineStartResult> startEngine({bool useFrontCamera = false}) async {
     try {
       final result = await _methodChannel.invokeMapMethod<String, dynamic>(
         'startEngine',
         {'useFrontCamera': useFrontCamera},
       );
-      if (result == null) return null;
+      if (result == null) {
+        return const ArEngineStartResult(
+          errorCode: 'EMPTY_RESPONSE',
+          errorMessage: 'Native AR engine returned empty response.',
+        );
+      }
       final textureId = (result['textureId'] as num?)?.toInt();
-      if (textureId == null || textureId < 0) return null;
-      return NativeArSessionInfo(
-        textureId: textureId,
-        previewWidth: (result['width'] as num?)?.toInt() ?? 720,
-        previewHeight: (result['height'] as num?)?.toInt() ?? 1280,
-        usingGpuDelegate: (result['usingGpuDelegate'] as bool?) ?? true,
+      if (textureId == null || textureId < 0) {
+        return const ArEngineStartResult(
+          errorCode: 'INVALID_TEXTURE',
+          errorMessage: 'Native AR engine returned an invalid textureId.',
+        );
+      }
+      return ArEngineStartResult(
+        session: NativeArSessionInfo(
+          textureId: textureId,
+          previewWidth: (result['width'] as num?)?.toInt() ?? 720,
+          previewHeight: (result['height'] as num?)?.toInt() ?? 1280,
+          usingGpuDelegate: (result['usingGpuDelegate'] as bool?) ?? true,
+        ),
       );
-    } on MissingPluginException {
-      return null;
-    } on PlatformException {
-      return null;
+    } on MissingPluginException catch (e) {
+      return ArEngineStartResult(
+        errorCode: 'MISSING_PLUGIN',
+        errorMessage: e.message ?? 'Native AR channel not registered.',
+      );
+    } on PlatformException catch (e) {
+      return ArEngineStartResult(
+        errorCode: e.code,
+        errorMessage: e.message ?? e.code,
+      );
+    } catch (e) {
+      return ArEngineStartResult(
+        errorCode: 'UNKNOWN',
+        errorMessage: e.toString(),
+      );
     }
   }
 
