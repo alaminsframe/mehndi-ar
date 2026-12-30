@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "baseModelGlbKey": "models/mehndi_hand_base.glb",
+  "designs": [
+    {
+      "id": "royal_mandala",
+      "name": "Royal Mandala",
+      "nameBn": "রয়্যাল মন্ডলা",
+      "category": "bridal",
+      "recommendedSide": "palm",
+      "textureKey": "designs/royal_mandala.png",
+      "glbKey": "models/royal_mandala_hand.glb"
+    },
+    {
+      "id": "arabic_vine",
+      "name": "Arabic Vine",
+      "nameBn": "অ্যারাবিক লতা",
+      "category": "arabic",
+      "recommendedSide": "palm",
+      "textureKey": "designs/arabic_vine.png",
+      "glbKey": "models/arabic_vine_hand.glb"
+    },
+    {
+      "id": "lotus_palm",
+      "name": "Sacred Lotus",
+      "nameBn": "পদ্ম ফুল",
+      "category": "bridal",
+      "recommendedSide": "palm",
+      "textureKey": "designs/lotus_palm.png",
+      "glbKey": "models/lotus_palm_hand.glb"
+    },
+    {
+      "id": "floral_backhand",
+      "name": "Haath Phool",
+      "nameBn": "হাতফুল (পিঠ)",
+      "category": "backHand",
+      "recommendedSide": "back",
+      "textureKey": "designs/floral_backhand.png",
+      "glbKey": "models/floral_backhand_hand.glb"
+    },
+    {
+      "id": "minimal_rings",
+      "name": "Minimalist Chic",
+      "nameBn": "মিনিমাল ডিজাইন",
+      "category": "minimal",
+      "recommendedSide": "back",
+      "textureKey": "designs/minimal_rings.png",
+      "glbKey": "models/minimal_rings_hand.glb"
+    },
+    {
+      "id": "bridal_jaali",
+      "name": "Bridal Jaali",
+      "nameBn": "ব্রাইডাল জালি",
+      "category": "bridal",
+      "recommendedSide": "palm",
+      "textureKey": "designs/bridal_jaali.png",
+      "glbKey": "models/bridal_jaali_hand.glb"
+    }
+  ]
+}

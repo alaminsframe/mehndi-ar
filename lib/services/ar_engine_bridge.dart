@@ -108,6 +108,15 @@ class ArEngineBridge {
     } catch (_) {}
   }
 
+  Future<void> setShowMeshWireframe(bool enabled) async {
+    try {
+      await _methodChannel.invokeMethod<void>(
+        'setShowMeshWireframe',
+        {'enabled': enabled},
+      );
+    } catch (_) {}
+  }
+
   /// Uploads transparent RGBA Mehndi texture bytes directly to GPU texture memory
   /// for the specified hand side (`palm` or `back`).
   Future<void> uploadDesignTexture({

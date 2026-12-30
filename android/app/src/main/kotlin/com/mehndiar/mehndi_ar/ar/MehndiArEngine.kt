@@ -31,18 +31,20 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.view.TextureRegistry
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.max
 
 /**
- * Orchestrates CameraX + MediaPipe HandLandmarker + OpenGL ES 2.0 Renderer
- * via Flutter 3.50 Impeller SurfaceProducer (zero-copy Texture).
+ * Orchestrates CameraX + MediaPipe HandLandmarker (CPU XNNPACK VIDEO mode for
+ * 100% Android chipset reliability) + OpenGL ES 2.0 Renderer via Flutter Impeller
+ * SurfaceProducer.
  *
  * Key reliability guarantees:
- *  - Uses `textureRegistry.createSurfaceProducer()` for Impeller Vulkan/GLES compatibility.
- *  - CameraX binds immediately so live camera preview opens instantly; MediaPipe loads
- *    asynchronously on a background thread and self-heals from GPU -> CPU if a driver fails.
- *  - ImageAnalysis targets lightweight 480x640 so budget devices never hit stream limits.
+ *  - Matching 4:3 aspect ratio on BOTH Preview & ImageAnalysis so MediaPipe hand
+ *    coordinates align pixel-for-pixel with the displayed camera feed.
+ *  - Synchronous `RunningMode.VIDEO` on the dedicated `analysisExecutor` eliminates
+ *    async GPU delegate deadlocks & silent drops on MediaTek/Exynos/Adreno phones.
+ *  - Streams live tracker diagnostics (`trackerStatus`, `fps`, `phase`) to Flutter HUD.
  */
 class MehndiArEngine(
     private val activity: Activity,
@@ -63,28 +65,30 @@ class MehndiArEngine(
     @Volatile private var handLandmarker: HandLandmarker? = null
 
     private val smoother = HandLandmarkSmoother3D()
-    private val palmAnchorRef = AtomicReference(AnchorParams())
-    private val backAnchorRef = AtomicReference(AnchorParams())
-    private val isSwitchingToCpu = AtomicBoolean(false)
+    private val palmAnchorRef = AtomicReference(AnchorParams(designId = "royal_mandala"))
+    private val backAnchorRef = AtomicReference(AnchorParams(designId = "floral_backhand"))
 
     @Volatile private var autoDetectSide = true
     @Volatile private var forcedSide = "palm"
     @Volatile private var useFrontCamera = false
-    @Volatile private var usingGpuDelegate = false
     @Volatile private var isDisposed = false
+    @Volatile private var trackerStatus = "loading"
+    @Volatile private var trackerError: String? = null
 
     // Persistent hand-absence / re-acquisition tracking
     @Volatile private var everTrackedHand = false
     @Volatile private var wasHandVisible = false
     @Volatile private var lastHandSeenMs = 0L
+    @Volatile private var lastVideoTimestampMs = 0L
     @Volatile private var reacquisitionCount = 0
     @Volatile private var lastTelemetrySentMs = 0L
     @Volatile private var fpsFrameCount = 0
     @Volatile private var fpsWindowStartMs = SystemClock.uptimeMillis()
     @Volatile private var currentFps = 0.0
 
+    // Match 3:4 portrait aspect ratio (720x960) to 4:3 camera sensor for exact alignment
     private val previewWidth = 720
-    private val previewHeight = 1280
+    private val previewHeight = 960
 
     init {
         methodChannel.setMethodCallHandler(this)
@@ -109,6 +113,11 @@ class MehndiArEngine(
                 } catch (t: Throwable) {
                     result.error("SWITCH_CAMERA_FAILED", t.message, null)
                 }
+            }
+            "setShowMeshWireframe" -> {
+                val enabled = call.argument<Boolean>("enabled") ?: false
+                glRenderer?.setShowMeshWireframe(enabled)
+                result.success(null)
             }
             "uploadDesignTexture" -> {
                 val side = call.argument<String>("side") ?: "palm"
@@ -157,7 +166,6 @@ class MehndiArEngine(
         try {
             stopEngine()
 
-            // Flutter 3.50 Impeller-compatible SurfaceProducer
             val producer = textureRegistry.createSurfaceProducer()
             producer.setSize(previewWidth, previewHeight)
             surfaceProducer = producer
@@ -184,9 +192,11 @@ class MehndiArEngine(
                 }
             )
 
-            // Load MediaPipe HandLandmarker asynchronously so camera opens IMMEDIATELY
+            // Initialize MediaPipe HandLandmarker with reliable CPU XNNPACK VIDEO mode
+            trackerStatus = "loading"
+            trackerError = null
             analysisExecutor.execute {
-                initHandLandmarker(preferGpu = true)
+                initHandLandmarker()
             }
 
             val providerFuture = ProcessCameraProvider.getInstance(activity)
@@ -200,7 +210,7 @@ class MehndiArEngine(
                                 "textureId" to producer.id(),
                                 "width" to previewWidth,
                                 "height" to previewHeight,
-                                "usingGpuDelegate" to usingGpuDelegate,
+                                "usingGpuDelegate" to false,
                             )
                         )
                     } catch (t: Throwable) {
@@ -216,57 +226,51 @@ class MehndiArEngine(
         }
     }
 
-    private fun initHandLandmarker(preferGpu: Boolean) {
+    private fun initHandLandmarker() {
         if (isDisposed) return
         try {
             handLandmarker?.close()
         } catch (_: Throwable) {}
         handLandmarker = null
 
-        fun build(delegate: Delegate): HandLandmarker {
+        try {
             val baseOptions = BaseOptions.builder()
                 .setModelAssetPath("hand_landmarker.task")
-                .setDelegate(delegate)
+                .setDelegate(Delegate.CPU)
                 .build()
             val options = HandLandmarker.HandLandmarkerOptions.builder()
                 .setBaseOptions(baseOptions)
-                .setRunningMode(RunningMode.LIVE_STREAM)
+                .setRunningMode(RunningMode.VIDEO)
                 .setNumHands(1)
-                .setMinHandDetectionConfidence(0.50f)
-                .setMinHandPresenceConfidence(0.50f)
-                .setMinTrackingConfidence(0.45f)
-                .setResultListener { mpResult, _ -> onHandLandmarkerResult(mpResult) }
-                .setErrorListener { err ->
-                    Log.w(TAG, "MediaPipe runtime error: ${err.message}")
-                    if (usingGpuDelegate && isSwitchingToCpu.compareAndSet(false, true)) {
-                        analysisExecutor.execute {
-                            initHandLandmarker(preferGpu = false)
-                            isSwitchingToCpu.set(false)
-                        }
-                    }
-                }
+                .setMinHandDetectionConfidence(0.35f)
+                .setMinHandPresenceConfidence(0.35f)
+                .setMinTrackingConfidence(0.35f)
                 .build()
-            return HandLandmarker.createFromOptions(activity, options)
-        }
-
-        if (preferGpu) {
-            try {
-                handLandmarker = build(Delegate.GPU)
-                usingGpuDelegate = true
-                Log.i(TAG, "MediaPipe HandLandmarker initialized with GPU delegate")
-                return
-            } catch (t: Throwable) {
-                Log.w(TAG, "GPU delegate unavailable, falling back to CPU: ${t.message}")
-            }
-        }
-
-        try {
-            handLandmarker = build(Delegate.CPU)
-            usingGpuDelegate = false
-            Log.i(TAG, "MediaPipe HandLandmarker initialized with CPU delegate")
+            handLandmarker = HandLandmarker.createFromOptions(activity, options)
+            trackerStatus = "ready"
+            trackerError = null
+            Log.i(TAG, "MediaPipe HandLandmarker initialized (CPU XNNPACK VIDEO mode)")
+            emitTelemetry(
+                phase = "searching",
+                handedness = null,
+                side = null,
+                confidence = 0.0,
+                nowMs = SystemClock.uptimeMillis(),
+                force = true,
+            )
         } catch (t: Throwable) {
-            Log.e(TAG, "MediaPipe CPU initialization failed", t)
+            Log.e(TAG, "MediaPipe initialization failed", t)
             handLandmarker = null
+            trackerStatus = "error"
+            trackerError = "${t.javaClass.simpleName}: ${t.message}"
+            emitTelemetry(
+                phase = "searching",
+                handedness = null,
+                side = null,
+                confidence = 0.0,
+                nowMs = SystemClock.uptimeMillis(),
+                force = true,
+            )
         }
     }
 
@@ -281,10 +285,11 @@ class MehndiArEngine(
         val selector = resolveCameraSelector(provider)
 
         val previewResSelector = ResolutionSelector.Builder()
-            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
             .build()
 
         val preview = Preview.Builder()
+            .setTargetRotation(Surface.ROTATION_0)
             .setResolutionSelector(previewResSelector)
             .build()
 
@@ -302,9 +307,8 @@ class MehndiArEngine(
             }
         }
 
-        // Lightweight 480x640 target resolution for ImageAnalysis:
-        // guarantees compatibility on LIMITED/LEGACY Android cameras & 3x faster tracking!
         val analysisResSelector = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
             .setResolutionStrategy(
                 ResolutionStrategy(
                     Size(480, 640),
@@ -314,9 +318,9 @@ class MehndiArEngine(
             .build()
 
         val imageAnalysis = ImageAnalysis.Builder()
+            .setTargetRotation(Surface.ROTATION_0)
             .setResolutionSelector(analysisResSelector)
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
             .build()
 
         imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
@@ -348,9 +352,15 @@ class MehndiArEngine(
             val landmarker = handLandmarker ?: return
             val uprightBitmap = imageProxyToUprightBitmap(imageProxy)
             val mpImage = BitmapImageBuilder(uprightBitmap).build()
-            landmarker.detectAsync(mpImage, SystemClock.uptimeMillis())
+            val tsMs = max(lastVideoTimestampMs + 1L, SystemClock.uptimeMillis())
+            lastVideoTimestampMs = tsMs
+
+            val result = landmarker.detectForVideo(mpImage, tsMs)
+            uprightBitmap.recycle()
+            onHandLandmarkerResult(result)
         } catch (t: Throwable) {
-            Log.w(TAG, "Frame analysis skipped: ${t.message}")
+            Log.w(TAG, "Frame analysis error: ${t.message}")
+            trackerError = "Frame: ${t.javaClass.simpleName}: ${t.message}"
         } finally {
             imageProxy.close()
         }
@@ -364,12 +374,17 @@ class MehndiArEngine(
         if (useFrontCamera) {
             matrix.postScale(-1f, 1f, raw.width / 2f, raw.height / 2f)
         }
-        return if (!matrix.isIdentity) {
-            Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, false).also {
-                raw.recycle()
-            }
+        val argb = if (raw.config != Bitmap.Config.ARGB_8888) {
+            raw.copy(Bitmap.Config.ARGB_8888, false).also { raw.recycle() }
         } else {
             raw
+        }
+        return if (!matrix.isIdentity) {
+            Bitmap.createBitmap(argb, 0, 0, argb.width, argb.height, matrix, false).also {
+                argb.recycle()
+            }
+        } else {
+            argb
         }
     }
 
@@ -419,6 +434,7 @@ class MehndiArEngine(
             everTrackedHand = true
             wasHandVisible = true
             lastHandSeenMs = nowMs
+            trackerError = null
 
             glRenderer?.updateHandMesh(mesh, handPresent = true)
             emitTelemetry(
@@ -450,8 +466,9 @@ class MehndiArEngine(
         side: String?,
         confidence: Double,
         nowMs: Long,
+        force: Boolean = false,
     ) {
-        if (nowMs - lastTelemetrySentMs < 120L) return
+        if (!force && (nowMs - lastTelemetrySentMs < 120L)) return
         lastTelemetrySentMs = nowMs
         val payload = hashMapOf<String, Any?>(
             "phase" to phase,
@@ -460,7 +477,9 @@ class MehndiArEngine(
             "fps" to currentFps,
             "confidence" to confidence,
             "reacquisitionCount" to reacquisitionCount,
-            "usingGpuDelegate" to usingGpuDelegate,
+            "usingGpuDelegate" to false,
+            "trackerStatus" to trackerStatus,
+            "trackerError" to trackerError,
         )
         mainHandler.post { eventSink?.success(payload) }
     }

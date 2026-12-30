@@ -165,10 +165,11 @@ class _DesignThumbnailCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final ImageProvider provider =
-        design.source == MehndiDesignSource.bundledAsset
-            ? AssetImage(design.path)
-            : FileImage(File(design.path));
+    final ImageProvider provider = switch (design.source) {
+      MehndiDesignSource.bundledAsset => AssetImage(design.path),
+      MehndiDesignSource.remoteCdn => NetworkImage(design.path),
+      MehndiDesignSource.localConvertedFile => FileImage(File(design.path)),
+    };
 
     return GestureDetector(
       onTap: onTap,

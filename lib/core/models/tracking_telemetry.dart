@@ -23,7 +23,9 @@ class TrackingTelemetry {
     this.fps = 0.0,
     this.confidence = 0.0,
     this.reacquisitionCount = 0,
-    this.usingGpuDelegate = true,
+    this.usingGpuDelegate = false,
+    this.trackerStatus = 'ready',
+    this.trackerError,
   });
 
   final TrackingPhase phase;
@@ -34,6 +36,9 @@ class TrackingTelemetry {
   /// Increments every time the hand exits the frame and seamlessly re-locks.
   final int reacquisitionCount;
   final bool usingGpuDelegate;
+  /// `loading`, `ready`, or `error` from native MediaPipe hand landmarker.
+  final String trackerStatus;
+  final String? trackerError;
 
   bool get isHandVisible => phase == TrackingPhase.tracking;
 
@@ -56,7 +61,9 @@ class TrackingTelemetry {
       fps: (map['fps'] as num?)?.toDouble() ?? 0.0,
       confidence: (map['confidence'] as num?)?.toDouble() ?? 0.0,
       reacquisitionCount: (map['reacquisitionCount'] as num?)?.toInt() ?? 0,
-      usingGpuDelegate: (map['usingGpuDelegate'] as bool?) ?? true,
+      usingGpuDelegate: (map['usingGpuDelegate'] as bool?) ?? false,
+      trackerStatus: (map['trackerStatus'] as String?) ?? 'ready',
+      trackerError: map['trackerError'] as String?,
     );
   }
 }

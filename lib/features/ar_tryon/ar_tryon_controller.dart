@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -14,11 +14,13 @@ import '../../services/anchor_persistence_service.dart';
 import '../../services/ar_engine_bridge.dart';
 import '../../services/design_repository.dart';
 
-/// Reactive controller coordinating:
-///  - Native GPU AR Engine lifecycle & zero-copy Flutter Texture
-///  - Persistent Hand-Local UV Anchors (Palm & Back of Hand)
-///  - Design library (bundled + custom user-converted 3D Mehndi textures)
-///  - Direct pinch/drag/rotate calibration gestures & studio preview fallback
+/// Two-stage reactive controller following AR Virtual Try-On HCI research
+/// (Task Separation: Design Studio Selection -> Focused Live 3D AR Camera):
+///  - Stage 1 (Design Studio): Browse designs, preview stain colors, upload &
+///    auto-convert Pinterest/gallery images to 3D textures (zero camera battery drain).
+///  - Stage 2 (Live 3D AR Camera): Opened directly by the bottom Camera CTA;
+///    runs CameraX + MediaPipe CPU XNNPACK + OpenGL GPU VBO renderer with
+///    haptic lock-on feedback and Persistent Hand-Local UV Anchoring.
 class ArTryOnController extends ChangeNotifier {
   ArTryOnController({
     ArEngineBridge? arBridge,
@@ -36,12 +38,14 @@ class ArTryOnController extends ChangeNotifier {
   Timer? _persistDebounce;
 
   bool _isInitializing = true;
-  bool _cameraPermissionGranted = false;
+  bool _isOpeningCamera = false;
+  bool _isCameraActive = false;
   bool _cameraPermanentlyDenied = false;
   String? _cameraErrorMessage;
   bool _useFrontCamera = false;
-  bool _studioPreviewMode = false;
-  bool _studioHandPresent = true;
+  bool _showMeshWireframe = false;
+  bool _wasHandTracked = false;
+
   NativeArSessionInfo? _nativeSession;
   TrackingTelemetry _telemetry = const TrackingTelemetry();
   HandAnchorSession _anchorSession = HandAnchorSession.initial;
@@ -49,16 +53,15 @@ class ArTryOnController extends ChangeNotifier {
   MehndiCategory _selectedCategory = MehndiCategory.all;
   String? _lastSnapshotPath;
 
-  // Cached PNG bytes for instant preview & native GPU texture upload
   final Map<String, Uint8List> _designBytesCache = {};
 
   bool get isInitializing => _isInitializing;
-  bool get cameraPermissionGranted => _cameraPermissionGranted;
+  bool get isOpeningCamera => _isOpeningCamera;
+  bool get isCameraActive => _isCameraActive && _nativeSession != null;
   bool get cameraPermanentlyDenied => _cameraPermanentlyDenied;
   String? get cameraErrorMessage => _cameraErrorMessage;
   bool get useFrontCamera => _useFrontCamera;
-  bool get isStudioPreviewMode => _studioPreviewMode || _nativeSession == null;
-  bool get studioHandPresent => _studioHandPresent;
+  bool get showMeshWireframe => _showMeshWireframe;
   NativeArSessionInfo? get nativeSession => _nativeSession;
   TrackingTelemetry get telemetry => _telemetry;
   HandAnchorSession get anchorSession => _anchorSession;
@@ -72,7 +75,7 @@ class ArTryOnController extends ChangeNotifier {
   }
 
   HandSurfaceSide get displayedSide {
-    if (!isStudioPreviewMode &&
+    if (isCameraActive &&
         _anchorSession.autoDetectSide &&
         _telemetry.detectedSide != null) {
       return _telemetry.detectedSide!;
@@ -99,7 +102,6 @@ class ArTryOnController extends ChangeNotifier {
     _designs = await _designRepository.loadAllDesigns();
     _anchorSession = await _persistenceService.loadSession();
 
-    // Ensure saved design IDs still exist (e.g., if a custom design was deleted)
     if (_anchorSession.palmAnchor.hasDesign &&
         designById(_anchorSession.palmAnchor.designId) == null) {
       _anchorSession = _anchorSession.copyWith(
@@ -113,98 +115,135 @@ class ArTryOnController extends ChangeNotifier {
       );
     }
 
-    await _startNativeCameraIfPermitted();
-
     _isInitializing = false;
     notifyListeners();
+
+    if (!Platform.environment.containsKey('FLUTTER_TEST')) {
+      unawaited(_refreshRemoteR2Catalog());
+    }
   }
 
-  Future<void> _startNativeCameraIfPermitted() async {
-    _cameraErrorMessage = null;
-    if (Platform.environment.containsKey('FLUTTER_TEST')) {
-      _cameraPermissionGranted = false;
-      _studioPreviewMode = true;
-      _telemetry = const TrackingTelemetry(phase: TrackingPhase.studioPreview);
-      return;
+  Future<void> _refreshRemoteR2Catalog() async {
+    final synced = await _designRepository.syncRemoteCatalogFromR2();
+    if (synced != null && synced.isNotEmpty) {
+      _designs = synced;
+      notifyListeners();
     }
+  }
+
+  /// Triggered when the user taps the bottom "ক্যামেরায় হাতে দেখুন" button
+  /// after choosing a design in Stage 1.
+  Future<bool> openLiveCamera() async {
+    if (_isOpeningCamera) return false;
+    _isOpeningCamera = true;
+    _cameraErrorMessage = null;
+    notifyListeners();
 
     try {
+      if (Platform.environment.containsKey('FLUTTER_TEST')) {
+        _cameraErrorMessage = 'টেস্ট এনভায়রনমেন্টে ক্যামেরা অনুপলব্ধ।';
+        return false;
+      }
+
       var status = await Permission.camera.status;
       if (!status.isGranted) {
         status = await Permission.camera.request();
       }
-      _cameraPermissionGranted = status.isGranted;
       _cameraPermanentlyDenied = status.isPermanentlyDenied;
+
+      if (!status.isGranted) {
+        _cameraErrorMessage = _cameraPermanentlyDenied
+            ? 'ক্যামেরা পারমিশন বন্ধ করা আছে। সেটিংস থেকে Camera অনুমতি দিন।'
+            : 'হাতে ৩ডি মেহেদি দেখতে ক্যামেরা অনুমতি দিন।';
+        return false;
+      }
+
+      final startResult = await _arBridge.startEngine(
+        useFrontCamera: _useFrontCamera,
+      );
+      if (!startResult.isSuccess || startResult.session == null) {
+        _cameraErrorMessage =
+            'ক্যামেরা চালু হয়নি (${startResult.errorCode ?? 'ERROR'}): ${startResult.errorMessage ?? ''}';
+        return false;
+      }
+
+      _nativeSession = startResult.session;
+      _isCameraActive = true;
+      _wasHandTracked = false;
+      _telemetry = const TrackingTelemetry(
+        phase: TrackingPhase.searching,
+        trackerStatus: 'loading',
+      );
+
+      _telemetrySub?.cancel();
+      _telemetrySub = _arBridge.telemetryStream().listen((event) {
+        final nowTracked = event.phase == TrackingPhase.tracking;
+        if (nowTracked && !_wasHandTracked) {
+          // Multimodal tactile confirmation when 3D Mehndi locks onto hand
+          unawaited(HapticFeedback.mediumImpact());
+        }
+        _wasHandTracked = nowTracked;
+        _telemetry = event;
+        notifyListeners();
+      });
+
+      await _syncBothTexturesToGpu();
+      await _arBridge.syncAnchorSession(_anchorSession);
+      if (_showMeshWireframe) {
+        await _arBridge.setShowMeshWireframe(true);
+      }
+      return true;
     } catch (e) {
-      _cameraPermissionGranted = false;
-      _cameraErrorMessage = 'ক্যামেরা পারমিশন চেক করা যায়নি: $e';
-    }
-
-    if (!_cameraPermissionGranted) {
-      _studioPreviewMode = true;
-      _telemetry = const TrackingTelemetry(phase: TrackingPhase.studioPreview);
-      return;
-    }
-
-    final startResult = await _arBridge.startEngine(
-      useFrontCamera: _useFrontCamera,
-    );
-    if (!startResult.isSuccess || startResult.session == null) {
-      _studioPreviewMode = true;
-      _cameraErrorMessage =
-          '${startResult.errorCode ?? 'ERROR'}: ${startResult.errorMessage ?? 'ক্যামেরা চালু করা যায়নি'}';
-      _telemetry = const TrackingTelemetry(phase: TrackingPhase.studioPreview);
-      return;
-    }
-
-    _nativeSession = startResult.session;
-    _studioPreviewMode = false;
-    _cameraErrorMessage = null;
-    _telemetry = const TrackingTelemetry(phase: TrackingPhase.searching);
-
-    _telemetrySub?.cancel();
-    _telemetrySub = _arBridge.telemetryStream().listen((event) {
-      _telemetry = event;
+      _cameraErrorMessage = 'ক্যামেরা চালু করতে সমস্যা হয়েছে: $e';
+      return false;
+    } finally {
+      _isOpeningCamera = false;
       notifyListeners();
-    });
-
-    await _syncBothTexturesToGpu();
-    await _arBridge.syncAnchorSession(_anchorSession);
+    }
   }
 
-  Future<void> retryCameraPermission() async {
+  /// Exits Live 3D AR Camera cleanly, releasing camera hardware to save battery.
+  Future<void> closeLiveCamera() async {
+    _isCameraActive = false;
+    _wasHandTracked = false;
+    _telemetrySub?.cancel();
+    _telemetrySub = null;
+    _nativeSession = null;
+    notifyListeners();
+    await _arBridge.stopEngine();
+  }
+
+  Future<void> openCameraSettingsAndRetry() async {
     if (_cameraPermanentlyDenied) {
       await openAppSettings();
     }
-    await _startNativeCameraIfPermitted();
+    await openLiveCamera();
+  }
+
+  void dismissCameraError() {
+    _cameraErrorMessage = null;
     notifyListeners();
   }
 
   void setCategory(MehndiCategory category) {
     if (_selectedCategory == category) return;
     _selectedCategory = category;
+    unawaited(HapticFeedback.selectionClick());
     notifyListeners();
   }
 
-  void toggleStudioPreview() {
-    if (_nativeSession == null) {
-      _studioPreviewMode = true;
-      notifyListeners();
-      return;
+  Future<void> toggleMeshWireframe() async {
+    _showMeshWireframe = !_showMeshWireframe;
+    unawaited(HapticFeedback.selectionClick());
+    notifyListeners();
+    if (_nativeSession != null) {
+      await _arBridge.setShowMeshWireframe(_showMeshWireframe);
     }
-    _studioPreviewMode = !_studioPreviewMode;
-    notifyListeners();
-  }
-
-  /// Simulates removing the hand from camera view and bringing it back in Studio Mode
-  /// so users can preview the Persistent Hand-Local UV Anchor lock behavior.
-  void toggleStudioHandPresence() {
-    _studioHandPresent = !_studioHandPresent;
-    notifyListeners();
   }
 
   Future<void> switchCamera() async {
     _useFrontCamera = !_useFrontCamera;
+    unawaited(HapticFeedback.selectionClick());
     notifyListeners();
     if (_nativeSession != null) {
       await _arBridge.switchCamera(useFrontCamera: _useFrontCamera);
@@ -212,9 +251,10 @@ class ArTryOnController extends ChangeNotifier {
   }
 
   Future<void> selectDesign(MehndiDesign design) async {
-    final targetSide = _anchorSession.activeEditSide;
+    final targetSide = displayedSide;
     final current = _anchorSession.anchorFor(targetSide);
     final updated = current.copyWith(designId: design.id);
+    unawaited(HapticFeedback.selectionClick());
     _updateAnchorSession(_anchorSession.updateAnchor(targetSide, updated));
     await _uploadSingleTextureToGpu(targetSide, design);
   }
@@ -223,7 +263,7 @@ class ArTryOnController extends ChangeNotifier {
     required Uint8List convertedPngBytes,
     required String displayNameBn,
   }) async {
-    final targetSide = _anchorSession.activeEditSide;
+    final targetSide = displayedSide;
     final design = await _designRepository.saveConvertedCustomDesign(
       pngBytes: convertedPngBytes,
       displayNameBn: displayNameBn,
@@ -257,10 +297,12 @@ class ArTryOnController extends ChangeNotifier {
   }
 
   void setActiveEditSide(HandSurfaceSide side) {
+    unawaited(HapticFeedback.selectionClick());
     _updateAnchorSession(_anchorSession.copyWith(activeEditSide: side));
   }
 
   void toggleAnchorLock() {
+    unawaited(HapticFeedback.lightImpact());
     _updateAnchorSession(
       _anchorSession.copyWith(isAnchorLocked: !_anchorSession.isAnchorLocked),
     );
@@ -289,6 +331,7 @@ class ArTryOnController extends ChangeNotifier {
   }
 
   void setStainPreset(HennaStainPreset preset) {
+    unawaited(HapticFeedback.selectionClick());
     final side = displayedSide;
     final current = _anchorSession.anchorFor(side);
     _updateAnchorSession(
@@ -322,6 +365,7 @@ class ArTryOnController extends ChangeNotifier {
   }
 
   void toggleMirrorHorizontal() {
+    unawaited(HapticFeedback.selectionClick());
     final side = displayedSide;
     final current = _anchorSession.anchorFor(side);
     _updateAnchorSession(
@@ -333,6 +377,7 @@ class ArTryOnController extends ChangeNotifier {
   }
 
   void resetActiveAnchorTransform() {
+    unawaited(HapticFeedback.lightImpact());
     final side = displayedSide;
     final current = _anchorSession.anchorFor(side);
     _updateAnchorSession(
@@ -341,6 +386,8 @@ class ArTryOnController extends ChangeNotifier {
   }
 
   Future<String?> captureAndSaveSnapshot() async {
+    if (!isCameraActive) return null;
+    unawaited(HapticFeedback.heavyImpact());
     final bytes = await _arBridge.captureSnapshot();
     if (bytes == null || bytes.isEmpty) return null;
     final dir = await getApplicationDocumentsDirectory();

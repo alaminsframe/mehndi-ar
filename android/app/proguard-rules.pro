@@ -1,10 +1,12 @@
-# Keep MediaPipe Tasks Vision classes and JNI callbacks
+# Keep MediaPipe Tasks Vision classes, AutoValue models, and JNI callbacks
 -keep class com.google.mediapipe.** { *; }
 -keep interface com.google.mediapipe.** { *; }
+-keep class com.google.auto.value.** { *; }
 -keep class com.google.protobuf.** { *; }
 -keep class com.google.android.gms.** { *; }
 -dontwarn com.google.mediapipe.**
 -dontwarn com.google.protobuf.**
+-dontwarn com.google.auto.value.**
 
 # Keep CameraX reflection-loaded providers and use cases
 -keep class androidx.camera.** { *; }

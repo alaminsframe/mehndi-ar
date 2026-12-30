@@ -8,15 +8,11 @@ class TrackingStatusHud extends StatelessWidget {
   const TrackingStatusHud({
     super.key,
     required this.telemetry,
-    required this.isStudioPreview,
-    required this.studioHandPresent,
     required this.isAnchorLocked,
     required this.displayedSide,
   });
 
   final TrackingTelemetry telemetry;
-  final bool isStudioPreview;
-  final bool studioHandPresent;
   final bool isAnchorLocked;
   final HandSurfaceSide displayedSide;
 
@@ -25,11 +21,11 @@ class TrackingStatusHud extends StatelessWidget {
     final (Color dotColor, String label) = _resolveStatus();
 
     return AnimatedContainer(
-      duration: const Duration(milliseconds: 220),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+      duration: const Duration(milliseconds: 200),
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
       decoration: BoxDecoration(
         color: MehndiTheme.surfaceGlass,
-        borderRadius: BorderRadius.circular(24),
+        borderRadius: BorderRadius.circular(22),
         border: Border.all(
           color: dotColor.withValues(alpha: 0.45),
           width: 1,
@@ -52,7 +48,7 @@ class TrackingStatusHud extends StatelessWidget {
               ],
             ),
           ),
-          const SizedBox(width: 8),
+          const SizedBox(width: 7),
           Flexible(
             child: Text(
               label,
@@ -60,17 +56,16 @@ class TrackingStatusHud extends StatelessWidget {
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(
                 color: MehndiTheme.warmCream,
-                fontSize: 12,
+                fontSize: 11.5,
                 fontWeight: FontWeight.w600,
-                letterSpacing: 0.1,
               ),
             ),
           ),
           if (isAnchorLocked) ...[
-            const SizedBox(width: 6),
+            const SizedBox(width: 5),
             const Icon(
               Icons.lock_rounded,
-              size: 13,
+              size: 12,
               color: MehndiTheme.antiqueGold,
             ),
           ],
@@ -80,30 +75,27 @@ class TrackingStatusHud extends StatelessWidget {
   }
 
   (Color, String) _resolveStatus() {
-    final sideText = displayedSide == HandSurfaceSide.palm ? 'তালু' : 'হাতের পিঠ';
-    if (isStudioPreview) {
-      if (!studioHandPresent) {
-        return (
-          MehndiTheme.antiqueGold,
-          'পজিশন সেভ আছে • হাত আনলেই লক হবে',
-        );
-      }
-      return (MehndiTheme.successJade, '৩ডি স্টুডিও প্রিভিউ • $sideText');
+    final sideText = displayedSide == HandSurfaceSide.palm ? 'তালু' : 'পিঠ';
+
+    if (telemetry.trackerStatus == 'error') {
+      return (
+        Colors.redAccent,
+        'এরর: ${telemetry.trackerError ?? 'মডেল লোড হয়নি'}',
+      );
+    }
+    if (telemetry.trackerStatus == 'loading') {
+      return (MehndiTheme.antiqueGold, 'মডেল লোড হচ্ছে...');
     }
 
     switch (telemetry.phase) {
       case TrackingPhase.tracking:
         final fpsPart = telemetry.fps > 1 ? ' • ${telemetry.fps.round()} FPS' : '';
-        return (MehndiTheme.successJade, 'হাত ট্র্যাকড • $sideText$fpsPart');
+        return (MehndiTheme.successJade, 'হাত লকড • $sideText$fpsPart');
       case TrackingPhase.anchorPreservedOutOfFrame:
-        return (
-          MehndiTheme.antiqueGold,
-          'পজিশন লক করা আছে • হাত আবার সামনে আনুন',
-        );
+        return (MehndiTheme.antiqueGold, 'পজিশন সেভ আছে');
       case TrackingPhase.searching:
-        return (Colors.orangeAccent, 'ক্যামেরার সামনে হাত ধরুন');
       case TrackingPhase.studioPreview:
-        return (MehndiTheme.successJade, '৩ডি প্রিভিউ • $sideText');
+        return (Colors.orangeAccent, 'হাত ফ্রেমে ধরুন');
     }
   }
 }

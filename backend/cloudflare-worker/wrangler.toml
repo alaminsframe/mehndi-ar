@@ -1,0 +1,7 @@
+name = "mehndi-ar-api"
+main = "src/index.js"
+compatibility_date = "2025-12-01"
+
+[[r2_buckets]]
+binding = "MEHNDI_BUCKET"
+bucket_name = "mehndi-ar-assets"

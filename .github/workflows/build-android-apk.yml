@@ -45,26 +45,26 @@ jobs:
           path: build/app/outputs/flutter-apk/app-*-release.apk
           retention-days: 30
 
-      - name: Publish Direct-Download GitHub Release (v1.0.1)
+      - name: Publish Direct-Download GitHub Release (v1.0.2)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk mehndi-ar-arm64.apk
           cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk mehndi-ar-armv7.apk
           cat << 'NOTES' > release_notes.md
-          Fixes Android live camera & 3D AR initialization on release builds:
-          - Added ProGuard/R8 keep rules for MediaPipe & CameraX
-          - Upgraded to Flutter 3.50 Impeller SurfaceProducer + universal OpenGL ES 2.0 shaders
-          - Async MediaPipe initialization with automatic GPU -> CPU self-healing
-          - Lightweight 480x640 ImageAnalysis for all Android devices
-          - Removed 8s permission timeout & added clear Camera Enable / Diagnostic banner
+          Major AR Tracking & UX Upgrade (v1.0.2):
+          - Fixed 3D Hand Mehndi rendering on Android GPUs using dedicated OpenGL ES 2.0 VBOs (GL_ARRAY_BUFFER)
+          - Switched MediaPipe HandLandmarker to reliable CPU XNNPACK VIDEO mode with 4:3 matched camera alignment & disabled R8 JNI stripping
+          - Redesigned 2-stage research-backed UX: Stage 1 Luxury Design Studio -> tap bottom "ক্যামেরায় হাতে দেখুন" CTA -> Stage 2 uncluttered Live 3D AR Camera
+          - Removed confusing top-right video icon; added animated Hand Positioning Guide, haptic lock-on feedback, and 3D Mesh Wireframe guide toggle
+          - Added 7 glTF 2.0 (.glb) 3D hand models + free-tier Cloudflare R2 Worker backend integration
 
           Download **mehndi-ar-arm64.apk** (recommended for modern Android phones) or **mehndi-ar-armv7.apk** (older 32-bit Android phones).
           NOTES
-          if gh release view v1.0.1 >/dev/null 2>&1; then
-            gh release upload v1.0.1 mehndi-ar-arm64.apk mehndi-ar-armv7.apk --clobber
+          if gh release view v1.0.2 >/dev/null 2>&1; then
+            gh release upload v1.0.2 mehndi-ar-arm64.apk mehndi-ar-armv7.apk --clobber
           else
-            gh release create v1.0.1 mehndi-ar-arm64.apk mehndi-ar-armv7.apk \
-              --title "Mehndi AR v1.0.1 — Camera & Live AR Fix" \
+            gh release create v1.0.2 mehndi-ar-arm64.apk mehndi-ar-armv7.apk \
+              --title "Mehndi AR v1.0.2 — Live 3D Hand Tracking Fix & Pro UX" \
               --notes-file release_notes.md
           fi

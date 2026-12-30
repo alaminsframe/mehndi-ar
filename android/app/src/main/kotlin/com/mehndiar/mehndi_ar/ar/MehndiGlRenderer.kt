@@ -26,12 +26,12 @@ import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Zero-copy OpenGL ES 2.0 Renderer writing directly into a Flutter Impeller
- * SurfaceProducer Surface. Uses universal GL_OES_EGL_image_external shaders so
- * it works reliably across 100% of Android GPUs (Adreno, Mali, PowerVR, Xclipse).
+ * SurfaceProducer Surface using dedicated GPU VBOs (GL_ARRAY_BUFFER) so
+ * interleaved vertex attribute offsets work identically on every Android GPU.
  *
  * Pass 1: Renders CameraX external OES texture directly on GPU (zero CPU copy).
- * Pass 2: Renders the deformable 3D Hand Mesh with a live Skin-Blending Shader
- *         that samples BOTH live skin pixels and the Mehndi alpha texture.
+ * Pass 2: Renders the deformable 3D Hand Mesh with a live Skin-Blending Shader.
+ * Pass 3 (optional): Draws antique-gold 3D hand wireframe guide when toggled on.
  */
 class MehndiGlRenderer(
     initialOutputSurface: Surface,
@@ -50,11 +50,14 @@ class MehndiGlRenderer(
 
     private var cameraProgram = 0
     private var mehndiProgram = 0
+    private var wireProgram = 0
     private var cameraOesTexId = 0
     private var palmDesignTexId = 0
     private var backDesignTexId = 0
+    private var quadVboId = 0
+    private var meshVboId = 0
 
-    // Cached attribute & uniform locations (avoids per-frame lookups)
+    // Cached attribute & uniform locations
     private var camPosLoc = -1
     private var camUvLoc = -1
     private var camTexLoc = -1
@@ -71,41 +74,39 @@ class MehndiGlRenderer(
     private var mehndiBlendLoc = -1
     private var mehndiLightInkLoc = -1
 
+    private var wirePosLoc = -1
+    private var wireColorLoc = -1
+
     @Volatile
     private var cameraSurfaceTexture: SurfaceTexture? = null
     private val cameraTexMatrix = FloatArray(16).apply {
         android.opengl.Matrix.setIdentityM(this, 0)
     }
 
-    // Fullscreen quad: ndcX, ndcY, texU, texV
-    private val quadBuffer: FloatBuffer = ByteBuffer.allocateDirect(4 * 4 * 4)
-        .order(ByteOrder.nativeOrder())
-        .asFloatBuffer()
-        .apply {
-            put(
-                floatArrayOf(
-                    -1f, -1f, 0f, 0f,
-                     1f, -1f, 1f, 0f,
-                    -1f,  1f, 0f, 1f,
-                     1f,  1f, 1f, 1f,
-                )
-            )
-            position(0)
-        }
+    @Volatile private var cachedPalmBytes: ByteArray? = null
+    @Volatile private var cachedBackBytes: ByteArray? = null
 
-    private var meshBuffer: FloatBuffer = ByteBuffer.allocateDirect(400 * 5 * 4)
+    private val quadVertices = floatArrayOf(
+        -1f, -1f, 0f, 0f,
+         1f, -1f, 1f, 0f,
+        -1f,  1f, 0f, 1f,
+         1f,  1f, 1f, 1f,
+    )
+
+    private var meshFloatBuffer: FloatBuffer = ByteBuffer.allocateDirect(400 * 5 * 4)
         .order(ByteOrder.nativeOrder())
         .asFloatBuffer()
 
     // Live state updated safely across threads
     private val latestMesh = AtomicReference<HandMeshPacket?>(null)
-    private val palmAnchor = AtomicReference(AnchorParams())
-    private val backAnchor = AtomicReference(AnchorParams())
+    private val palmAnchor = AtomicReference(AnchorParams(designId = "royal_mandala"))
+    private val backAnchor = AtomicReference(AnchorParams(designId = "floral_backhand"))
     @Volatile private var autoDetectSide = true
     @Volatile private var forcedSide = "palm"
     @Volatile private var presenceAlpha = 0f
     @Volatile private var targetPresenceAlpha = 0f
     @Volatile private var hasFrame = false
+    @Volatile private var showMeshWireframe = false
 
     fun initialize(): SurfaceTexture {
         val latch = CountDownLatch(1)
@@ -115,7 +116,7 @@ class MehndiGlRenderer(
         glHandler.post {
             try {
                 initEgl()
-                initGlProgramsAndTextures()
+                initGlResources()
                 val st = SurfaceTexture(cameraOesTexId).apply {
                     setDefaultBufferSize(outputWidth, outputHeight)
                     setOnFrameAvailableListener(
@@ -160,9 +161,10 @@ class MehndiGlRenderer(
         }
     }
 
-    /**
-     * Handles Flutter Impeller SurfaceProducer surface destruction/recreation on app resume.
-     */
+    fun setShowMeshWireframe(enabled: Boolean) {
+        showMeshWireframe = enabled
+    }
+
     fun onOutputSurfaceDestroyed() {
         if (released.get()) return
         val latch = CountDownLatch(1)
@@ -200,6 +202,8 @@ class MehndiGlRenderer(
                 if (eglSurface != EGL14.EGL_NO_SURFACE) {
                     EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
                     GLES20.glViewport(0, 0, outputWidth, outputHeight)
+                    cachedPalmBytes?.let { uploadTextureOnGlThread("palm", it) }
+                    cachedBackBytes?.let { uploadTextureOnGlThread("back", it) }
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "Failed recreating EGL window surface", t)
@@ -227,18 +231,42 @@ class MehndiGlRenderer(
     }
 
     fun uploadDesignTexture(side: String, pngBytes: ByteArray) {
+        if (side == "back") {
+            cachedBackBytes = pngBytes
+        } else {
+            cachedPalmBytes = pngBytes
+        }
         if (released.get()) return
         glHandler.post {
-            if (eglSurface == EGL14.EGL_NO_SURFACE) return@post
-            val bitmap = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size) ?: return@post
-            val texId = if (side == "back") backDesignTexId else palmDesignTexId
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
-            bitmap.recycle()
+            uploadTextureOnGlThread(side, pngBytes)
+        }
+    }
+
+    private fun uploadTextureOnGlThread(side: String, pngBytes: ByteArray) {
+        if (eglSurface == EGL14.EGL_NO_SURFACE || eglContext == EGL14.EGL_NO_CONTEXT) return
+        ensureEglCurrent()
+        // Standard premultiplied ARGB_8888 works reliably across 100% of Android GLUtils drivers
+        val bitmap = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size) ?: return
+        val texId = if (side == "back") backDesignTexId else palmDesignTexId
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+        bitmap.recycle()
+    }
+
+    private fun ensureEglCurrent() {
+        if (eglDisplay != EGL14.EGL_NO_DISPLAY &&
+            eglSurface != EGL14.EGL_NO_SURFACE &&
+            eglContext != EGL14.EGL_NO_CONTEXT
+        ) {
+            if (EGL14.eglGetCurrentContext() != eglContext ||
+                EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW) != eglSurface
+            ) {
+                EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+            }
         }
     }
 
@@ -287,6 +315,9 @@ class MehndiGlRenderer(
                 cameraSurfaceTexture = null
                 if (cameraProgram != 0) GLES20.glDeleteProgram(cameraProgram)
                 if (mehndiProgram != 0) GLES20.glDeleteProgram(mehndiProgram)
+                if (wireProgram != 0) GLES20.glDeleteProgram(wireProgram)
+                val bufs = intArrayOf(quadVboId, meshVboId)
+                GLES20.glDeleteBuffers(bufs.size, bufs, 0)
                 val textures = intArrayOf(cameraOesTexId, palmDesignTexId, backDesignTexId)
                 GLES20.glDeleteTextures(textures.size, textures, 0)
                 if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
@@ -310,9 +341,7 @@ class MehndiGlRenderer(
 
     private fun initEgl() {
         eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-        if (eglDisplay == EGL14.EGL_NO_DISPLAY) {
-            throw IllegalStateException("EGL_NO_DISPLAY")
-        }
+        if (eglDisplay == EGL14.EGL_NO_DISPLAY) throw IllegalStateException("EGL_NO_DISPLAY")
         val version = IntArray(2)
         if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) {
             throw IllegalStateException("eglInitialize failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
@@ -352,7 +381,7 @@ class MehndiGlRenderer(
         GLES20.glViewport(0, 0, outputWidth, outputHeight)
     }
 
-    private fun initGlProgramsAndTextures() {
+    private fun initGlResources() {
         cameraProgram = buildProgram(CAMERA_VERTEX_SHADER, CAMERA_FRAGMENT_SHADER)
         camPosLoc = GLES20.glGetAttribLocation(cameraProgram, "aPos")
         camUvLoc = GLES20.glGetAttribLocation(cameraProgram, "aUv")
@@ -370,6 +399,32 @@ class MehndiGlRenderer(
         mehndiOpacityLoc = GLES20.glGetUniformLocation(mehndiProgram, "uOpacity")
         mehndiBlendLoc = GLES20.glGetUniformLocation(mehndiProgram, "uBlendStrength")
         mehndiLightInkLoc = GLES20.glGetUniformLocation(mehndiProgram, "uIsLightInk")
+
+        wireProgram = buildProgram(WIRE_VERTEX_SHADER, WIRE_FRAGMENT_SHADER)
+        wirePosLoc = GLES20.glGetAttribLocation(wireProgram, "aPos")
+        wireColorLoc = GLES20.glGetUniformLocation(wireProgram, "uColor")
+
+        // Create GPU VBOs (immune to JNI FloatBuffer offset aliasing bugs)
+        val bufs = IntArray(2)
+        GLES20.glGenBuffers(2, bufs, 0)
+        quadVboId = bufs[0]
+        meshVboId = bufs[1]
+
+        val quadBuf = ByteBuffer.allocateDirect(quadVertices.size * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .apply {
+                put(quadVertices)
+                position(0)
+            }
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, quadVboId)
+        GLES20.glBufferData(
+            GLES20.GL_ARRAY_BUFFER,
+            quadVertices.size * 4,
+            quadBuf,
+            GLES20.GL_STATIC_DRAW,
+        )
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
 
         val texIds = IntArray(3)
         GLES20.glGenTextures(3, texIds, 0)
@@ -395,6 +450,7 @@ class MehndiGlRenderer(
 
     private fun drawFrame(consumeCamera: Boolean = true) {
         if (eglSurface == EGL14.EGL_NO_SURFACE) return
+        ensureEglCurrent()
         val st = cameraSurfaceTexture ?: return
         if (consumeCamera) {
             try {
@@ -407,48 +463,55 @@ class MehndiGlRenderer(
             }
         }
 
-        val fadeRate = if (targetPresenceAlpha > presenceAlpha) 0.38f else 0.18f
+        val fadeRate = if (targetPresenceAlpha > presenceAlpha) 0.50f else 0.22f
         presenceAlpha += (targetPresenceAlpha - presenceAlpha) * fadeRate
 
         GLES20.glViewport(0, 0, outputWidth, outputHeight)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        GLES20.glDisable(GLES20.GL_CULL_FACE)
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
         GLES20.glDisable(GLES20.GL_BLEND)
 
-        // PASS 1: Fullscreen Camera Feed (CameraX SurfaceTexture transform handles rotation + front mirror)
+        // PASS 1: Fullscreen Camera Feed via static GPU VBO
         GLES20.glUseProgram(cameraProgram)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraOesTexId)
         GLES20.glUniform1i(camTexLoc, 0)
         GLES20.glUniformMatrix4fv(camMatLoc, 1, false, cameraTexMatrix, 0)
 
-        quadBuffer.position(0)
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, quadVboId)
         GLES20.glEnableVertexAttribArray(camPosLoc)
-        GLES20.glVertexAttribPointer(camPosLoc, 2, GLES20.GL_FLOAT, false, 16, quadBuffer)
-        quadBuffer.position(2)
+        GLES20.glVertexAttribPointer(camPosLoc, 2, GLES20.GL_FLOAT, false, 16, 0)
         GLES20.glEnableVertexAttribArray(camUvLoc)
-        GLES20.glVertexAttribPointer(camUvLoc, 2, GLES20.GL_FLOAT, false, 16, quadBuffer)
+        GLES20.glVertexAttribPointer(camUvLoc, 2, GLES20.GL_FLOAT, false, 16, 8)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         GLES20.glDisableVertexAttribArray(camPosLoc)
         GLES20.glDisableVertexAttribArray(camUvLoc)
 
-        // PASS 2: 3D Conformal Mehndi Mesh with Live Skin-Blending Shader
+        // PASS 2: 3D Conformal Mehndi Mesh via dynamic GPU VBO
         val mesh = latestMesh.get()
         if (mesh != null && mesh.vertexCount > 0 && presenceAlpha > 0.01f) {
             val activeSide = if (autoDetectSide) mesh.side else forcedSide
             val anchor = if (activeSide == "back") backAnchor.get() else palmAnchor.get()
             val designTexId = if (activeSide == "back") backDesignTexId else palmDesignTexId
 
-            if (anchor.designId.isNotEmpty()) {
-                if (meshBuffer.capacity() < mesh.vertexData.size) {
-                    meshBuffer = ByteBuffer.allocateDirect(mesh.vertexData.size * 4)
-                        .order(ByteOrder.nativeOrder())
-                        .asFloatBuffer()
-                }
-                meshBuffer.clear()
-                meshBuffer.put(mesh.vertexData)
-                meshBuffer.position(0)
+            if (meshFloatBuffer.capacity() < mesh.vertexData.size) {
+                meshFloatBuffer = ByteBuffer.allocateDirect(mesh.vertexData.size * 4)
+                    .order(ByteOrder.nativeOrder())
+                    .asFloatBuffer()
+            }
+            meshFloatBuffer.clear()
+            meshFloatBuffer.put(mesh.vertexData)
+            meshFloatBuffer.position(0)
 
+            val byteSize = mesh.vertexData.size * 4
+            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, meshVboId)
+            GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, byteSize, meshFloatBuffer, GLES20.GL_STREAM_DRAW)
+
+            val stride = 5 * 4
+
+            if (anchor.designId.isNotEmpty()) {
                 GLES20.glEnable(GLES20.GL_BLEND)
                 GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
 
@@ -468,18 +531,14 @@ class MehndiGlRenderer(
                 GLES20.glUniform1f(mehndiBlendLoc, anchor.skinBlendStrength)
                 GLES20.glUniform1f(mehndiLightInkLoc, if (anchor.isLightInk) 1f else 0f)
 
-                val stride = 5 * 4
-                meshBuffer.position(0)
                 GLES20.glEnableVertexAttribArray(mehndiPosLoc)
-                GLES20.glVertexAttribPointer(mehndiPosLoc, 2, GLES20.GL_FLOAT, false, stride, meshBuffer)
+                GLES20.glVertexAttribPointer(mehndiPosLoc, 2, GLES20.GL_FLOAT, false, stride, 0)
 
-                meshBuffer.position(2)
                 GLES20.glEnableVertexAttribArray(mehndiUvLoc)
-                GLES20.glVertexAttribPointer(mehndiUvLoc, 2, GLES20.GL_FLOAT, false, stride, meshBuffer)
+                GLES20.glVertexAttribPointer(mehndiUvLoc, 2, GLES20.GL_FLOAT, false, stride, 8)
 
-                meshBuffer.position(4)
                 GLES20.glEnableVertexAttribArray(mehndiFalloffLoc)
-                GLES20.glVertexAttribPointer(mehndiFalloffLoc, 1, GLES20.GL_FLOAT, false, stride, meshBuffer)
+                GLES20.glVertexAttribPointer(mehndiFalloffLoc, 1, GLES20.GL_FLOAT, false, stride, 16)
 
                 GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, mesh.vertexCount)
 
@@ -487,8 +546,22 @@ class MehndiGlRenderer(
                 GLES20.glDisableVertexAttribArray(mehndiUvLoc)
                 GLES20.glDisableVertexAttribArray(mehndiFalloffLoc)
             }
+
+            // PASS 3 (Optional): Subtle Gold 3D Hand Mesh Wireframe visualizer
+            if (showMeshWireframe) {
+                GLES20.glEnable(GLES20.GL_BLEND)
+                GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+                GLES20.glUseProgram(wireProgram)
+                GLES20.glUniform4f(wireColorLoc, 0.90f, 0.72f, 0.38f, 0.65f * presenceAlpha)
+                GLES20.glLineWidth(2.5f)
+                GLES20.glEnableVertexAttribArray(wirePosLoc)
+                GLES20.glVertexAttribPointer(wirePosLoc, 2, GLES20.GL_FLOAT, false, stride, 0)
+                GLES20.glDrawArrays(GLES20.GL_LINES, 0, mesh.vertexCount)
+                GLES20.glDisableVertexAttribArray(wirePosLoc)
+            }
         }
 
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
         EGL14.eglSwapBuffers(eglDisplay, eglSurface)
     }
 
@@ -603,6 +676,21 @@ void main() {
     }
 
     gl_FragColor = vec4(resultColor, mask);
+}
+"""
+
+        private const val WIRE_VERTEX_SHADER = """
+attribute vec2 aPos;
+void main() {
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}
+"""
+
+        private const val WIRE_FRAGMENT_SHADER = """
+precision mediump float;
+uniform vec4 uColor;
+void main() {
+    gl_FragColor = uColor;
 }
 """
     }

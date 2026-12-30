@@ -29,12 +29,9 @@ android {
     buildTypes {
         release {
             signingConfig = signingConfigs.getByName("debug")
-            isMinifyEnabled = true
-            isShrinkResources = true
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro",
-            )
+            // Keep MediaPipe Tasks Vision JNI & protobuf reflection 100% intact
+            isMinifyEnabled = false
+            isShrinkResources = false
         }
     }
 }

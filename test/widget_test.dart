@@ -195,16 +195,18 @@ void main() {
   });
 
   group('ArTryOnScreen Widget Smoke Test', () {
-    testWidgets('renders Try-On screen with built-in designs and anchor controls',
+    testWidgets('renders Stage 1 Design Studio with primary Camera Try-On CTA',
         (tester) async {
       SharedPreferences.setMockInitialValues({});
       await tester.pumpWidget(const MehndiArApp());
       await tester.pumpAndSettle();
 
+      expect(find.text('মেহেদি AR'), findsOneWidget);
+      expect(find.text('ক্যামেরায় হাতে দেখুন'), findsOneWidget);
       expect(find.text('ছবি দিন\n(অটো 3D)'), findsOneWidget);
       expect(find.text('তালু'), findsOneWidget);
       expect(find.text('পিঠ'), findsOneWidget);
-      expect(find.text('রঙ ও অ্যাডজাস্ট'), findsOneWidget);
+      expect(find.text('কাস্টমাইজ'), findsOneWidget);
     });
   });
 }
